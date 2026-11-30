@@ -49,6 +49,13 @@ final class AppContext: ObservableObject {
     // which is safe without additional locking. Mirrors `RoomContext.disconnecting`.
     nonisolated(unsafe) private var deviceUpdateDebounceTask: Task<Void, Never>?
 
+    /// Debounces simultaneous output + input writes to AudioManager so at most one
+    /// AVAudioEngine reconfiguration fires per combined device-switch event.
+    /// A combined device (AirPods, Bluetooth headset) changes both outputDevice and
+    /// inputDevice together; without this, two independent writes each trigger
+    /// LiveKit's "call ended" cue.
+    nonisolated(unsafe) private var pendingApplyTask: Task<Void, Never>?
+
     @Published var videoViewVisible: Bool = true {
         didSet { store.value.videoViewVisible = videoViewVisible }
     }
@@ -82,8 +89,7 @@ final class AppContext: ObservableObject {
             //   → didSet fires → would write AudioManager.shared.outputDevice again
             //   → triggers another onDeviceUpdate callback → handleDeviceUpdate…
             guard outputDevice.deviceId != AudioManager.shared.outputDevice.deviceId else { return }
-            AudioManager.shared.outputDevice = outputDevice
-            reloadAudioDevices()
+            schedulePendingApply()
         }
     }
     
@@ -99,8 +105,7 @@ final class AppContext: ObservableObject {
         didSet {
             // Same re-entrancy guard as outputDevice above.
             guard inputDevice.deviceId != AudioManager.shared.inputDevice.deviceId else { return }
-            AudioManager.shared.inputDevice = inputDevice
-            reloadAudioDevices()
+            schedulePendingApply()
         }
     }
     
@@ -161,9 +166,29 @@ final class AppContext: ObservableObject {
     
     deinit {
         deviceUpdateDebounceTask?.cancel()
+        pendingApplyTask?.cancel()
         AudioManager.shared.onDeviceUpdate = nil
     }
     
+    /// Coalesces rapid output + input device writes into a single AudioManager
+    /// reconfiguration. If only one device changed the task fires after 50ms with
+    /// a single write; if both changed within that window they are applied together
+    /// so LiveKit reconfigures its AVAudioEngine at most once.
+    private func schedulePendingApply() {
+        pendingApplyTask?.cancel()
+        pendingApplyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard let self, !Task.isCancelled else { return }
+            if AudioManager.shared.outputDevice.deviceId != self.outputDevice.deviceId {
+                AudioManager.shared.outputDevice = self.outputDevice
+            }
+            if AudioManager.shared.inputDevice.deviceId != self.inputDevice.deviceId {
+                AudioManager.shared.inputDevice = self.inputDevice
+            }
+            self.reloadAudioDevices()
+        }
+    }
+
     func syncWithSystemAudioDefaults() {
         let systemOutput = AudioManager.shared.defaultOutputDevice
         let systemInput = AudioManager.shared.defaultInputDevice
